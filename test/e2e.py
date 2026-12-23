@@ -85,6 +85,7 @@ def start_climem(log_path: Path, workdir: Path | None = None) -> subprocess.Pope
         "PROVIDER_API_KEY=test-key-not-real\n"
         f"PROVIDER_BASE_URL={MOCK_URL}/v1\n"
         "CLI_TOOL=opencode\n"
+        "MODEL_PROXY=mock-chat\n"
         # Keep Cognee fully offline and point both its chat and embedding
         # clients at the OpenAI-compatible mock provider.
         "LLM_PROVIDER=openai\n"
