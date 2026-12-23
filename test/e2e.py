@@ -272,7 +272,7 @@ def main() -> int:
             if m.get("role") == "system"
         )
         check("first turn has no stale memory injection",
-              "prior context remembered" not in sys_content)
+              "recalled_project_memory" not in sys_content)
 
         r = httpx.get(f"{CLIMEM_URL}/chat-log", trust_env=False, timeout=10)
         chat_log = r.json()
@@ -340,7 +340,7 @@ def main() -> int:
             if m.get("role") == "system"
         )
         check("title-generator requests skip memory injection",
-              "prior context remembered" not in title_sys)
+              "recalled_project_memory" not in title_sys)
 
         print("-- shutting down server B --", flush=True)
         cleanup_started = time.perf_counter()
