@@ -7,53 +7,120 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  integration:
+  lint-and-security:
+    name: Lint, secret scan, dependency audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
+      # Full history so gitleaks can scan every commit, not just HEAD.
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Scan for leaked secrets (gitleaks)
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+
+      # Pins must match the pyproject "dev" extra (hygiene tests assert
+      # this). Installed standalone so lint/audit stay fast and do not
+      # need the heavy cognee runtime tree.
+      - name: Install lint/audit tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ruff==0.17.8" "pip-audit==2.10.1"
+
+      - name: Lint with ruff
+        run: ruff check app test
+
+      # Non-blocking for now: as of Dec 2026 the cognee 1.5.3 transitive
+      # tree carries known vulnerabilities with no fix available inside
+      # cognee's own version caps (e.g. pypdf CVE-2026-150312, fixed in
+      # 7.2.0 but cognee requires pypdf<7). Findings still print on every
+      # run. Remove continue-on-error once the tree audits clean so this
+      # becomes a hard gate.
+      - name: Audit runtime dependencies (pip-audit)
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject requires-python >=3.10 and cognee 1.5.3 allows
+        # >=3.10,<3.15; CI covers the three newest supported minors.
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-          python -m pip install -e .
+          python -m pip install -e ".[dev]"
 
       - name: Compile Python sources
         run: python -m compileall -q app test
 
-      - name: Run mock-provider schema unit tests
-        run: coverage run --branch -m unittest -v test.test_mock_provider_schema test.test_mock_provider_concurrency
+      # All pytest-collectable tests under test/ (test_*.py, including
+      # test_cov_*.py). Coverage config (source=app, branch, fail_under
+      # floor) lives in pyproject [tool.coverage].
+      - name: Run test suite with coverage
+        run: |
+          python -m pytest --cov=app --cov-report=term-missing --cov-report=html \
+            | tee coverage-report.txt
 
-      - name: Run streaming chaos tests
-        run: coverage run --branch -m unittest -v test.test_chaos_streaming test.test_chaos_process
-
+      # Standalone integration scripts (spawn real servers); not pytest
+      # modules. Run once on 3.12 to keep matrix time sane.
       - name: Run fallback integration test
+        if: matrix.python-version == '3.12'
         run: python test/fallback_test.py
 
       - name: Run end-to-end integration test
+        if: matrix.python-version == '3.12'
         run: python test/e2e.py
 
-      - name: Generate coverage report
-        if: always()
-        run: |
-          coverage report -m | tee coverage-report.txt
-          coverage html
-
       - name: Upload coverage report
-        if: always()
-        uses: actions/upload-artifact@v7.0.1
+        if: always() && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-report
           path: |
             coverage-report.txt
             htmlcov/
+          if-no-files-found: ignore
+          retention-days: 14

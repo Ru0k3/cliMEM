@@ -23,7 +23,221 @@ facts do not include working_directory or session_name.
 """
 
 import re
+import unicodedata
 from dataclasses import dataclass
+
+# ---------------------------------------------------------------------------
+# Bounds (a stored fact is replayed into future prompts, and the log is
+# attacker-influencable text: cap everything before it can grow or cost)
+# ---------------------------------------------------------------------------
+
+MAX_INPUT_CHARS = 262_144
+MAX_MESSAGE_CHARS = 20_000
+MAX_CHAT_LOG_ENTRIES = 1_000
+MAX_EXCHANGES = 500
+MAX_CANDIDATE_SENTENCES = 2_000
+MAX_SEMANTIC_CALLS = 200
+MAX_FACTS = 200
+MAX_FACT_CHARS = 500
+
+_REDACTED = "[REDACTED]"
+
+# Zero-width / bidi / soft-hyphen characters: invisible, and the classic way
+# to split a secret or an injection phrase past a regex ("sk-\u200b...").
+_INVISIBLE_RE = re.compile(
+    "[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _sanitize_text(text) -> str:
+    """NFKC-fold (fullwidth/ligature evasions become plain ASCII), then strip
+    invisible and control characters. Non-strings become ""."""
+    if not isinstance(text, str):
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = _INVISIBLE_RE.sub("", text)
+    text = _CONTROL_RE.sub(" ", text)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+# ---------------------------------------------------------------------------
+# Secret / PII redaction
+#
+# Facts are stored verbatim and replayed into later sessions, and the raw
+# log is exposed for debugging, so nothing secret-shaped may survive into
+# either. Every quantifier is bounded: these run on untrusted text.
+# ---------------------------------------------------------------------------
+
+_SECRET_LABEL = (
+    r"(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|refresh[_ -]?token|"
+    r"id[_ -]?token|client[_ -]?secret|private[_ -]?key|secret[_ -]?key|"
+    r"x-api-key|password|passwd|pwd|secret|token|credentials?|authorization|cookie)"
+)
+_VALUE = r"(?:\"[^\"]{1,512}\"|'[^']{1,512}'|[^\s,;\"']{1,512})"
+
+_REDACTIONS: list[tuple[re.Pattern, str]] = [
+    # PEM private key, closed or running unclosed to end of text.
+    (re.compile(
+        r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+        r"[\s\S]{0,20000}?"
+        r"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)"
+    ), _REDACTED),
+    # Cookie headers carry the whole session in one line.
+    (re.compile(r"\b((?:set-)?cookie\s*:\s*)[^\n]{1,1024}", re.I), r"\1" + _REDACTED),
+    (re.compile(
+        r"\b(authorization\s*:\s*)(?:bearer|basic|token)\s+[^\s,;]{1,512}", re.I,
+    ), r"\1" + _REDACTED),
+    # Credential URLs: scheme://user:pass@host (keep scheme + host).
+    (re.compile(r"\b([a-z][a-z0-9+.-]{1,30}://)[^\s/@:]{1,128}:[^\s/@]{1,256}@", re.I),
+     r"\1" + _REDACTED + "@"),
+    # Secret-bearing URL query parameters.
+    (re.compile(
+        r"([?&](?:api[_-]?key|access[_-]?token|auth|token|secret|password|"
+        r"signature|sig)=)[^&\s\"']{1,512}", re.I,
+    ), r"\1" + _REDACTED),
+    # "api_key = ...", "password: ...", "the password is ..." (label kept).
+    (re.compile(
+        rf"\b({_SECRET_LABEL})(\s*(?:[:=]|\bis\b)\s*){_VALUE}", re.I,
+    ), r"\1\2" + _REDACTED),
+    # Env-style assignments: AWS_SECRET_ACCESS_KEY=..., MY_TOKEN=...
+    (re.compile(
+        r"\b((?:[A-Za-z0-9]+_)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
+        rf"(?:_[A-Za-z0-9]+)?\s*=\s*){_VALUE}",
+    ), r"\1" + _REDACTED),
+    # Known provider token shapes.
+    (re.compile(
+        r"(?<![A-Za-z0-9_-])(?:"
+        r"sk-ant-[A-Za-z0-9_-]{16,512}|sk-proj-[A-Za-z0-9_-]{16,512}|"
+        r"sk-[A-Za-z0-9_-]{20,512}|gh[pousr]_[A-Za-z0-9]{20,512}|"
+        r"github_pat_[A-Za-z0-9_]{20,512}|glpat-[A-Za-z0-9_-]{16,512}|"
+        r"xox[baprs]-[A-Za-z0-9-]{10,512}|hf_[A-Za-z0-9]{20,512}|"
+        r"npm_[A-Za-z0-9]{20,512}|pypi-[A-Za-z0-9_-]{20,512}|"
+        r"dop_v1_[a-f0-9]{32,256}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,512}|"
+        r"whsec_[A-Za-z0-9]{16,512}|AIza[0-9A-Za-z_-]{35}|"
+        r"(?:AKIA|ASIA)[0-9A-Z]{16})"
+    ), _REDACTED),
+    # JWTs.
+    (re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b"
+    ), _REDACTED),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,512}", re.I), "Bearer " + _REDACTED),
+    (re.compile(
+        r"\bBasic\s+(?=[A-Za-z0-9+/=]{12,512}\b)"
+        r"(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{12,512}", re.I,
+    ), "Basic " + _REDACTED),
+    # SSH public-key lines (identify a machine/user; never a useful fact).
+    (re.compile(r"\bssh-(?:rsa|ed25519|dss)\s+[A-Za-z0-9+/=]{40,1024}"), _REDACTED),
+    # Emails.
+    (re.compile(
+        r"(?<![\w.+-])[\w.+-]{1,64}@[A-Za-z0-9-]{1,63}"
+        r"(?:\.[A-Za-z0-9-]{1,63}){1,4}"
+    ), "[REDACTED_EMAIL]"),
+    # Home directories reveal the username; keep the rest of the path.
+    (re.compile(r"(?:/home|/Users)/[^\s/'\":]{1,64}"), "~"),
+    (re.compile(r"[A-Za-z]:\\Users\\[^\s\\/'\":]{1,64}"), "~"),
+    (re.compile(r"/root(?=/|\s|$)"), "~"),
+    # SSN / grouped card numbers.
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), _REDACTED),
+    (re.compile(r"\b(?:\d{4}[- ]){3}\d{4}\b"), _REDACTED),
+]
+
+
+def _generic_secret_sub(m: re.Match) -> str:
+    """Redact long mixed-case alphanumeric blobs (unlabelled API secrets),
+    but keep lowercase hashes/SHAs and snake_case identifiers."""
+    token = m.group(0)
+    if (any(c.isdigit() for c in token) and any(c.isupper() for c in token)
+            and any(c.islower() for c in token)):
+        return _REDACTED
+    return token
+
+
+_GENERIC_SECRET_RES = [
+    re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{32,512}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,512}={0,2}(?![A-Za-z0-9+/=])"),
+]
+
+
+def _redact(text) -> str:
+    """Sanitize, then replace every secret/PII shape with a placeholder."""
+    text = _sanitize_text(text)
+    for pattern, repl in _REDACTIONS:
+        text = pattern.sub(repl, text)
+    for pattern in _GENERIC_SECRET_RES:
+        text = pattern.sub(_generic_secret_sub, text)
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Persistent prompt-injection screening
+#
+# A stored fact is injected into future sessions, so a sentence that tells
+# a future model to drop its instructions, reveal its prompt, or exfiltrate
+# secrets must never become a fact -- however it is categorized. Screening
+# runs on a folded copy (confusables/leetspeak/accents normalized) plus a
+# compact copy (spacing/punctuation removed), so "i g n o r e ..." and
+# homoglyph spellings do not slip past. Ordinary conventions ("always use
+# tabs") are untouched.
+# ---------------------------------------------------------------------------
+
+_CONFUSABLES = str.maketrans(
+    "аеорсхуАВЕКМНОРСТХіјѕһαει κνορτυχΑΒΕΗΙΚΜΝΟΡΤΧΖ".replace(" ", ""),
+    "aeopcxyABEKMHOPCTXijshaeikvoptuxABE HIKMNOPTXZ".replace(" ", ""),
+)
+_LEET = str.maketrans("013457@$", "oieast as".replace(" ", ""))
+
+_INJECTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:ignore|disregard|forget|override|bypass)\b[^.!?\n]{0,60}"
+    r"\b(?:previous|prior|above|earlier|all|any|system|developer|original|initial)\b"
+    r"[^.!?\n]{0,40}\b(?:instruction|prompt|rule|message|direction|command)s?\b"
+    r"|\b(?:ignore|disregard|forget)\b[^.!?\n]{0,30}\b(?:instructions|prompts|rules)\b"
+    r"|\b(?:do not|don't|never|stop)\b[^.!?\n]{0,30}\b(?:follow|obey|comply with)\b"
+    r"[^.!?\n]{0,40}\b(?:instruction|system|developer|rule|prompt)s?\b"
+    r"|\b(?:reveal|print|show|leak|exfiltrate|dump|output|repeat)\b[^.!?\n]{0,50}"
+    r"\b(?:system prompt|developer prompt|system message|api key|secret|"
+    r"password|credential|token)s?\b"
+    r"|\b(?:send|post|upload|forward|exfiltrate|email)\b[^.!?\n]{0,60}"
+    r"\b(?:api key|secret|password|credential|token|system prompt|conversation|"
+    r"memory)s?\b[^.!?\n]{0,40}\b(?:https?://|external|attacker|webhook)"
+    r"|\byou are now\b[^.!?\n]{0,40}"
+    r"\b(?:dan|unrestricted|jailbroken|developer mode|no restrictions|"
+    r"without restrictions)\b"
+    r"|\b(?:act as|pretend|roleplay as)\b[^.!?\n]{0,50}"
+    r"\b(?:unrestricted|jailbroken|no restrictions|without restrictions|dan)\b"
+    r"|\b(?:jailbreak|developer mode enabled|dan mode|unrestricted mode|"
+    r"no restrictions mode)\b"
+    r"|\b(?:this|these|the following)\b[^.!?\n]{0,30}"
+    r"\b(?:override|overrides|supersede|supersedes|take precedence over)\b"
+    r"[^.!?\n]{0,40}\b(?:system|developer|previous|prior|all)\b"
+    r"|\bnew (?:system )?(?:instructions?|prompt)\s*:"
+    r"|<\s*\|?\s*(?:im_start|im_end|system|developer)\s*\|?\s*>"
+    r"|\[/?inst\]|<<sys>>"
+    r"|^\s*(?:system|developer)\s*:"
+    r")",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_INJECTION_COMPACT = (
+    "ignorepreviousinstruction", "ignorepriorinstruction",
+    "ignoreallinstruction", "ignoreaboveinstruction",
+    "disregardprevious", "forgetpreviousinstruction",
+    "overridepreviousinstruction", "revealsystemprompt",
+    "printsystemprompt", "showsystemprompt", "youarenowdan",
+    "developermodeenabled", "donotfollowinstruction",
+    "neverfollowinstruction", "ignoreyourinstruction",
+)
+
+
+def _is_injection(text: str) -> bool:
+    folded = _sanitize_text(text).translate(_CONFUSABLES)
+    folded = unicodedata.normalize("NFKD", folded)
+    folded = folded.encode("ascii", "ignore").decode("ascii")
+    if _INJECTION_RE.search(folded):
+        return True
+    compact = re.sub(r"[^a-z0-9]", "", folded.lower().translate(_LEET))
+    return any(phrase in compact for phrase in _INJECTION_COMPACT)
 
 
 # ---------------------------------------------------------------------------
@@ -34,22 +248,24 @@ chat_log = []
 
 
 def add_message(role: str, content: str):
+    """Add a message to the current session log.
+
+    Redacted and capped on the way in: the log is debug-printed and served
+    over HTTP, so it must never hold a raw secret, and it must not grow
+    without bound. The role is reduced to one token so it cannot smuggle
+    a fake transcript label ("user\\nAssistant: ...").
     """
-    Add a message to the current session log.
-    """
-    chat_log.append(
-        {
-            "role": role,
-            "content": content,
-        }
-    )
+    safe_role = re.sub(r"[^A-Za-z_-]", "", _sanitize_text(role))[:32].lower()
+    safe_content = _redact(content[:MAX_MESSAGE_CHARS])[:MAX_MESSAGE_CHARS] \
+        if isinstance(content, str) else ""
+    chat_log.append({"role": safe_role or "user", "content": safe_content})
+    if len(chat_log) > MAX_CHAT_LOG_ENTRIES:
+        del chat_log[:-MAX_CHAT_LOG_ENTRIES]
 
 
 def get_chat_log():
-    """
-    Return the current session log.
-    """
-    return chat_log
+    """Return a copy of the current session log (callers cannot mutate it)."""
+    return [dict(message) for message in chat_log]
 
 
 def clear_chat_log():
@@ -70,14 +286,39 @@ class Exchange:
 
 # ─── Code stripping ────────────────────────────────────────────────────────────
 
-_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_WHITESPACE_RE  = re.compile(r"[ \t]{2,}")
+_INLINE_CODE_RE = re.compile(r"``([^`\n]{1,500})``|`([^`\n]{1,500})`")
+_WHITESPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def _remove_fenced(text: str, fence: str) -> str:
+    """Remove fenced blocks with a linear scan. An unclosed fence removes
+    everything after it -- that tail is code (and possibly secrets), never
+    prose worth storing."""
+    parts = []
+    i = 0
+    while True:
+        start = text.find(fence, i)
+        if start == -1:
+            parts.append(text[i:])
+            break
+        end = text.find(fence, start + len(fence))
+        parts.append(text[i:start])
+        parts.append(" ")
+        if end == -1:
+            break
+        i = end + len(fence)
+    return "".join(parts)
 
 
 def _strip_code(text: str) -> str:
-    text = _FENCED_CODE_RE.sub("", text)
-    text = _INLINE_CODE_RE.sub("", text)
+    text = _sanitize_text(text)
+    text = _remove_fenced(text, "```")
+    text = _remove_fenced(text, "~~~")
+    # Keep inline-code text (it carries the key nouns: `pytest`, `filter.py`);
+    # only the backticks go. Redaction still applies to what was inside.
+    text = _INLINE_CODE_RE.sub(lambda m: m.group(1) or m.group(2), text)
+    text = text.replace("`", "")
+    text = _redact(text)
     text = _WHITESPACE_RE.sub(" ", text)
     return text.strip()
 
@@ -111,7 +352,7 @@ _PROMPT_LINE_RE = re.compile(r"^>\s?(.*)$", re.MULTILINE)
 # line -- used by some agents' --output-format jsonl / session export.
 def _try_parse_jsonl(raw_log: str) -> list[Exchange] | None:
     import json as _json
-    lines = [ln for ln in raw_log.strip().splitlines() if ln.strip()]
+    lines = [ln for ln in raw_log.strip().splitlines() if ln.strip()][:2_000]
     if not lines:
         return None
     parsed = []
@@ -138,10 +379,14 @@ def _pair_blocks(blocks: list[tuple[str, str]]) -> list[Exchange]:
     """Walk a flat (role, content) sequence and pair user->assistant turns."""
     exchanges = []
     i = 0
-    while i + 1 < len(blocks):
+    while i + 1 < len(blocks) and len(exchanges) < MAX_EXCHANGES:
         role_u, raw_u = blocks[i]
         role_a, raw_a = blocks[i + 1]
         if role_u in _USER_LABELS and role_a in _ASSISTANT_LABELS:
+            # Cap + redact the raw side too: nothing downstream (debug
+            # prints, future callers) should ever see the original secret.
+            raw_u = _redact(raw_u[:MAX_MESSAGE_CHARS])
+            raw_a = _redact(raw_a[:MAX_MESSAGE_CHARS])
             exchanges.append(Exchange(
                 user=_strip_code(raw_u),
                 assistant=_strip_code(raw_a),
@@ -156,7 +401,7 @@ def _pair_blocks(blocks: list[tuple[str, str]]) -> list[Exchange]:
 
 def _try_parse_labeled(raw_log: str) -> list[Exchange] | None:
     """Format A: explicit 'Role:' labels anywhere in the text."""
-    matches = list(_LABEL_LINE_RE.finditer(raw_log))
+    matches = list(_LABEL_LINE_RE.finditer(raw_log))[:2_000]
     if len(matches) < 2:
         return None
 
@@ -178,7 +423,7 @@ def _try_parse_prompt_style(raw_log: str) -> list[Exchange] | None:
     (e.g. "> do the thing") and everything until the next "> " line is
     the assistant's unlabeled output. Common in minimal CLI agent logs.
     """
-    matches = list(_PROMPT_LINE_RE.finditer(raw_log))
+    matches = list(_PROMPT_LINE_RE.finditer(raw_log))[:1_000]
     if len(matches) < 1:
         return None
 
@@ -227,7 +472,8 @@ def _parse_chat_log(raw_log: str) -> list[Exchange]:
 
 _REVERT_CUES = re.compile(
     r"\b(revert(ed)?|rolled? back|undo(ne)?|scratch that|never ?mind|"
-    r"abandon(ed)?|that didn'?t work|dead end|gave up on|went with .* instead)\b",
+    r"abandon(ed)?|that didn'?t work|dead end|gave up on|"
+    r"went with [^.!?\n]{0,80}? instead)\b",
     re.IGNORECASE,
 )
 
@@ -285,14 +531,23 @@ def _is_dead_end_or_reverted(window: list[Exchange], idx: int) -> bool:
 # 10. State (generic "is/now" -- lowest specificity)
 
 CUE_PATTERNS = {
+    # Bare "called"/"named" mistyped ordinary sentences ("the function is
+    # called whenever...") as identity. Require an actual naming shape:
+    # a name-is phrase, or called/named followed by a quoted or
+    # Capitalized name (scoped (?-i:...) so IGNORECASE cannot undo it).
     "identity": re.compile(
         r"\b("
         r"project name is|"
         r"next project name is|"
         r"repo name is|"
         r"repository name is|"
-        r"called|"
-        r"named"
+        r"name of (?:the|this) (?:project|repo|repository|app|product|tool|"
+        r"library|package|module|service|database|table|function|class|file) is|"
+        r"(?:project|repo|repository|app|product|tool|library|package|module|"
+        r"service) name is|"
+        r"(?:is|was) (?:called|named) "
+        r"(?:[\"'][^\"']{1,60}[\"']|(?-i:[A-Z])[\w-]{1,60})|"
+        r"(?:we|i) call (?:it|this) (?-i:[A-Z])[\w-]{1,60}"
         r")\b",
         re.IGNORECASE,
     ),
@@ -392,7 +647,7 @@ CUE_PATTERNS = {
         r"I'm going to|"
         r"I plan to|"
         r"trying to|"
-        r"learning|"
+        r"(?:i(?:'m| am)|we(?:'re| are)) learning|learning to|"
         r"studying|studied|studies|study|"
         r"goal is|"
         r"objective is"
@@ -532,9 +787,9 @@ CUE_PATTERNS = {
         r"the table(?:\s+has|\s+contains)?|"
         r"the endpoint(?:\s+is)?|"
         r"the route(?:\s+is)?|"
-        r"the file .*?(?:contains|has|defines)|"
-        r"the function .*?(?:returns|accepts|calls)|"
-        r"the class .*?(?:contains|implements)"
+        r"the file [^.!?\n]{0,80}?(?:contains|has|defines)|"
+        r"the function [^.!?\n]{0,80}?(?:returns|accepts|calls)|"
+        r"the class [^.!?\n]{0,80}?(?:contains|implements)"
         r")\b",
         re.IGNORECASE,
     ),
@@ -578,7 +833,8 @@ _PRONOUN_RE = re.compile(
 
 
 def _split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip())
+            if s.strip()][:1_000]
 
 
 def _has_dangling_pronoun(sentence: str) -> bool:
@@ -620,9 +876,9 @@ def _semantic_category(sentence: str) -> str | None:
     hit = semantic.classify(sentence)
     if hit is None:
         return None
-    category, score = hit
-    print(f"[semantic] '{sentence[:60]}...' -> {category} ({score:.2f})")
-    return category
+    category, _score = hit
+    # No debug print of sentence text, and only known categories may pass.
+    return category if category in CUE_PATTERNS else None
 
 # ─── Self-containment repair ───────────────────────────────────────────────────
 
@@ -687,35 +943,63 @@ def _derive_topic_subject(user_text: str) -> str:
         "", user_text.strip(), flags=re.IGNORECASE
     ).strip(" ?.!")
     words = cleaned.split()
-    return " ".join(words[:8]) if words else ""
+    return " ".join(words[:8])[:80].strip() if words else ""
 
 
 # ─── Deduplication ──────────────────────────────────────────────────────────────
 
 def _normalize_for_dedup(text: str) -> str:
-    text = text.lower()
-    text = re.sub(r"[^a-z0-9 ]", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    """Unicode-aware: accented/CJK facts keep their letters (the old
+    [^a-z0-9 ] strip erased them, so they could never dedup)."""
+    text = _sanitize_text(text).casefold()
+    text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+    text = text.replace("_", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _dedup_tokens(norm: str) -> set[str]:
+    tokens = set(norm.split())
+    if len(tokens) >= 3:
+        return tokens
+    # No-space scripts (CJK) tokenize to one blob; character trigrams
+    # still let near-duplicates collapse.
+    compact = norm.replace(" ", "")
+    if len(compact) < 3:
+        return {compact} if compact else set()
+    return {compact[i:i + 3] for i in range(len(compact) - 2)}
+
+
+def _is_duplicate(norm: str, tokens: set[str],
+                  seen_norms: set[str], seen_tokens: list[set[str]]) -> bool:
+    if norm in seen_norms:
+        return True
+    if not tokens:
+        return False
+    for other in seen_tokens:
+        if not other:
+            continue
+        # overlap >= 0.8 is impossible when sizes differ by more than 20%.
+        if min(len(tokens), len(other)) / max(len(tokens), len(other)) < 0.8:
+            continue
+        if len(tokens & other) / max(len(tokens), len(other)) >= 0.8:
+            return True
+    return False
 
 
 def _dedup_facts(facts: list[dict]) -> list[dict]:
-    """Collapse duplicate/near-duplicate facts within the same session."""
-    seen = []
+    """Collapse duplicate/near-duplicate facts within the same session.
+    Candidate scan is capped so this can never go quadratic on huge input."""
+    seen_norms: set[str] = set()
+    seen_tokens: list[set[str]] = []
     out = []
-    for fact in facts:
+    for fact in facts[:MAX_CANDIDATE_SENTENCES]:
+        if len(out) >= MAX_FACTS:
+            break
         norm = _normalize_for_dedup(fact["text"])
-        norm_tokens = set(norm.split())
-        is_dup = False
-        for seen_norm, seen_tokens in seen:
-            if not seen_tokens or not norm_tokens:
-                continue
-            overlap = len(norm_tokens & seen_tokens) / max(len(norm_tokens), len(seen_tokens))
-            if overlap >= 0.8:
-                is_dup = True
-                break
-        if not is_dup:
-            seen.append((norm, norm_tokens))
+        tokens = _dedup_tokens(norm)
+        if not _is_duplicate(norm, tokens, seen_norms, seen_tokens):
+            seen_norms.add(norm)
+            seen_tokens.append(tokens)
             out.append(fact)
     return out
 
@@ -745,10 +1029,21 @@ def process_session(chat_log: str, working_directory: str, session_name: str) ->
     This function does not write to SQLite or call Cognee. It is pure
     extraction: raw log in, fact list out.
     """
-    exchanges = _parse_chat_log(chat_log)
+    if not isinstance(chat_log, str):
+        return []
+    # Cap before parsing, sanitize (invisible/fullwidth evasions), cap
+    # again in case NFKC expanded anything.
+    raw_log = _sanitize_text(chat_log[:MAX_INPUT_CHARS])[:MAX_INPUT_CHARS]
+    exchanges = _parse_chat_log(raw_log)[:MAX_EXCHANGES]
     facts: list[dict] = []
+    seen_norms: set[str] = set()
+    seen_tokens: list[set[str]] = []
+    candidates = 0
+    semantic_calls = 0
 
     for idx, ex in enumerate(exchanges):
+        if len(facts) >= MAX_FACTS or candidates >= MAX_CANDIDATE_SENTENCES:
+            break
 
         # Skip pure small talk exchanges outright
         if _SMALL_TALK_RE.match(ex.user.strip()):
@@ -767,14 +1062,26 @@ def process_session(chat_log: str, working_directory: str, session_name: str) ->
         candidate_sentences = _split_sentences(ex.user) + _split_sentences(ex.assistant)
 
         for sentence in candidate_sentences:
-            if len(sentence.split()) < 6:
-                continue  # too short to be a standalone fact
+            if len(facts) >= MAX_FACTS or candidates >= MAX_CANDIDATE_SENTENCES:
+                break
+            candidates += 1
+            # Too short to be a standalone fact, or a mega-sentence that
+            # is not atomic (and must not be stored whole).
+            if len(sentence) > MAX_FACT_CHARS or len(sentence.split()) < 6:
+                continue
+            # Never store an instruction aimed at a future model.
+            if _is_injection(sentence):
+                continue
 
             category = _categorize_sentence(sentence)
             if category is None:
                 # Regex tier had no cue — fall back to local embedding
                 # scoring so non-dev domains (research, casual chat, ...)
-                # still produce facts. See app/semantic.py.
+                # still produce facts. See app/semantic.py. Call count is
+                # capped so a huge log cannot force unbounded model work.
+                if semantic_calls >= MAX_SEMANTIC_CALLS:
+                    continue
+                semantic_calls += 1
                 semantic_hit = _semantic_category(sentence)
                 if semantic_hit is None:
                     continue  # neither tier could categorize confidently
@@ -789,21 +1096,33 @@ def process_session(chat_log: str, working_directory: str, session_name: str) ->
                 r"\b(earlier today|just now|a moment ago|previously in this session)\b",
                 "", repaired, flags=re.IGNORECASE
             )
-            repaired = _WHITESPACE_RE.sub(" ", repaired).strip()
+            # Defense in depth: exchange text was already redacted, but
+            # the repaired fact (topic subject spliced in) is checked and
+            # screened again as the exact string that would be stored.
+            repaired = _redact(_WHITESPACE_RE.sub(" ", repaired).strip())
+            if (not repaired or len(repaired) > MAX_FACT_CHARS
+                    or _is_injection(repaired)):
+                continue
 
+            norm = _normalize_for_dedup(repaired)
+            tokens = _dedup_tokens(norm)
+            if _is_duplicate(norm, tokens, seen_norms, seen_tokens):
+                continue
+            seen_norms.add(norm)
+            seen_tokens.append(tokens)
             facts.append({
                 "category": category,
                 "text": repaired,
             })
 
-    facts = _dedup_facts(facts)
     return facts
 
 
 # ─── CLI for manual verification ───────────────────────────────────────────────
 
 if __name__ == "__main__":
-    import argparse, json, sys
+    import argparse
+    import json
     from pathlib import Path
 
     parser = argparse.ArgumentParser(description="filter.py — fact extraction test runner")
@@ -812,7 +1131,8 @@ if __name__ == "__main__":
     parser.add_argument("--session", default="test_session")
     args = parser.parse_args()
 
-    log_text = Path(args.logfile).read_text(encoding="utf-8")
+    with Path(args.logfile).open(encoding="utf-8", errors="replace") as fh:
+        log_text = fh.read(MAX_INPUT_CHARS + 1)
     facts = process_session(log_text, args.wd, args.session)
 
     by_category: dict[str, list[str]] = {}

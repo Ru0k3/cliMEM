@@ -1,7 +1,11 @@
-fastapi
-uvicorn
-httpx
-python-dotenv
+# Runtime dependencies only (installed by install.sh).
+# Keep in sync with [project] dependencies in pyproject.toml;
+# test/test_cov_hygiene.py asserts the two lists match.
+# Dev/test tools (pytest, coverage, ruff, pip-audit) live in the
+# pyproject "dev" extra: pip install -e ".[dev]"
+fastapi>=0.116,<1
+uvicorn>=0.30,<1
+httpx>=0.27,<1
+python-dotenv>=1,<2
 cognee==1.5.3
-fastembed
-coverage==7.6.1
+fastembed>=0.3,<1

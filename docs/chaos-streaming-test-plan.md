@@ -93,6 +93,14 @@ Add the chaos suite as a separate workflow step after the normal mock-provider t
 
 The first implementation should land in `test/test_chaos_streaming.py`, with reusable helpers for starting processes, waiting for readiness, reading the first SSE event, killing a process group, and asserting bounded cleanup. The normal unit suite should continue to test schema generation independently; chaos tests should focus on stream lifecycle and fault recovery rather than Cognee persistence.
 
-## Known implementation gap to address before enforcing the suite
+## Implementation state (updated 24 Dec 2026)
 
-The current proxy creates an `httpx.AsyncClient(timeout=None)` and parses each received network chunk independently. A real partition can split an SSE line across chunks, so the production proxy should first gain a persistent line buffer and an explicit upstream timeout policy. The chaos suite should initially mark split-line handling as an expected failure or add the buffering fix before making that case a required CI gate.
+The gap this plan originally flagged is closed in the current code.
+`app/proxy.py` now sets an explicit upstream timeout
+(`CLIMEM_PROVIDER_TIMEOUT_SECONDS`, default 30 seconds) instead of
+`timeout=None`, and buffers partial SSE lines across network chunks
+before parsing them. The chaos tests live in
+`test/test_chaos_streaming.py` and `test/test_chaos_process.py` and run
+in CI (`.github/workflows/ci.yml`). Keep this plan as the fault model
+and scenario list. If proxy streaming behaviour changes, update this
+section in the same change.

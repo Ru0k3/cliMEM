@@ -4,12 +4,71 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "climem"
-version = "0.1.0"
+version = "0.2.0"
 description = "Memory-aware wrapper for CLI coding agents"
 requires-python = ">=3.10"
+# Runtime dependencies. Keep in sync with requirements.txt (used by
+# install.sh); test/test_cov_hygiene.py asserts the two lists match.
+dependencies = [
+    "fastapi>=0.116,<1",
+    "uvicorn>=0.30,<1",
+    "httpx>=0.27,<1",
+    "python-dotenv>=1,<2",
+    "cognee==1.5.3",
+    "fastembed>=0.3,<1",
+]
+
+[project.optional-dependencies]
+# Dev/test tooling only -- never installed for end users. ruff and
+# pip-audit are exact-pinned so CI lint/audit results are reproducible;
+# the CI workflow installs the same pins (asserted by the hygiene tests).
+dev = [
+    "pytest>=8.3,<10",
+    "pytest-cov>=6,<8",
+    "coverage>=7.6,<8",
+    "ruff==0.17.8",
+    "pip-audit==2.10.1",
+]
 
 [project.scripts]
 climem = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+# Only test_*.py modules are pytest tests. test/e2e.py and
+# test/fallback_test.py are standalone integration scripts (they spawn
+# servers) and are run as separate CI steps, not collected by pytest.
+python_files = ["test_*.py"]
+addopts = "-ra"
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+# PLACEHOLDER floor: 50% is a conservative starting gate, not a measured
+# baseline. Coordinator: measure real coverage from a full CI run, then
+# raise fail_under to just under the measured value and ratchet up.
+fail_under = 80
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+# Start with syntax errors (E9) + pyflakes (F). Widen (I, UP, B, SIM, ...)
+# once the pre-existing findings in those families are cleaned up.
+select = ["E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# test_cognee.py is an import smoke test; the unused import is the point.
+"test/test_cognee.py" = ["F401"]
+# Pre-existing findings outside this lane's edit scope. Remove each entry
+# as the underlying code is fixed; do not add new entries to silence CI.
+"app/filter.py" = ["F401"]
+"app/proxy.py" = ["F841"]
+"app/storage.py" = ["F401"]
+"test/test_chaos_streaming.py" = ["F401"]

@@ -57,7 +57,7 @@ class ChaosProcessTests(unittest.TestCase):
             with httpx.stream(
                 "POST", f"{CLIMEM_URL}/v1/chat/completions",
                 json=self.request_body(),
-                timeout=httpx.Timeout(2.0, read=1.0),
+                timeout=httpx.Timeout(2.0, read=1.0), trust_env=False,
             ) as response:
                 events.put(("status", response.status_code))
                 for line in response.iter_lines():
@@ -82,7 +82,7 @@ class ChaosProcessTests(unittest.TestCase):
         configured = httpx.post(
             f"{MOCK_URL}/chaos/stream",
             json={"emit_chunks": 2, "delay_between_ms": 1000, "never_complete": True},
-            timeout=3,
+            timeout=3, trust_env=False,
         )
         self.assertEqual(configured.status_code, 200)
         self.start_proxy()
@@ -111,15 +111,15 @@ class ChaosProcessTests(unittest.TestCase):
 
         self.mock = start_mock()
         self.assertTrue(wait_ready(f"{MOCK_URL}/failmode"), "mock provider did not restart")
-        httpx.delete(f"{MOCK_URL}/reset", timeout=3)
-        recovered = httpx.post(f"{CLIMEM_URL}/v1/chat/completions", json=self.request_body(), timeout=5)
+        httpx.delete(f"{MOCK_URL}/reset", timeout=3, trust_env=False)
+        recovered = httpx.post(f"{CLIMEM_URL}/v1/chat/completions", json=self.request_body(), timeout=5, trust_env=False)
         self.assertEqual(recovered.status_code, 200)
 
     def test_provider_crash_during_active_stream_allows_restart(self):
         configured = httpx.post(
             f"{MOCK_URL}/chaos/stream",
             json={"emit_chunks": 3, "delay_between_ms": 1000},
-            timeout=3,
+            timeout=3, trust_env=False,
         )
         self.assertEqual(configured.status_code, 200)
         self.start_proxy()
@@ -145,8 +145,8 @@ class ChaosProcessTests(unittest.TestCase):
 
         self.mock = start_mock()
         self.assertTrue(wait_ready(f"{MOCK_URL}/failmode"), "mock provider did not restart")
-        httpx.delete(f"{MOCK_URL}/reset", timeout=3)
-        recovered = httpx.post(f"{CLIMEM_URL}/v1/chat/completions", json=self.request_body(), timeout=5)
+        httpx.delete(f"{MOCK_URL}/reset", timeout=3, trust_env=False)
+        recovered = httpx.post(f"{CLIMEM_URL}/v1/chat/completions", json=self.request_body(), timeout=5, trust_env=False)
         self.assertEqual(recovered.status_code, 200)
 
 

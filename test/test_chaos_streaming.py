@@ -23,6 +23,10 @@ class FakeProviderResponse:
         for chunk in self.chunks:
             yield chunk
 
+    async def aiter_bytes(self, chunk_size=None):
+        for chunk in self.chunks:
+            yield chunk.encode() if isinstance(chunk, str) else chunk
+
     async def aread(self):
         return b""
 
@@ -81,6 +85,9 @@ def make_request(body: dict) -> Request:
 
 
 class ChaosStreamingASGITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        p = patch.object(proxy, "PROVIDER_BASE_URL", "http://127.0.0.1:9999/v1")
+        p.start(); self.addCleanup(p.stop)
     async def test_split_sse_line_is_reassembled_and_recorded(self):
         response = FakeProviderResponse([
             'data: {"choices":[{"delta":{"content":"Hel',
@@ -95,7 +102,7 @@ class ChaosStreamingASGITests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(result, StreamingResponse)
             streamed = []
             async for chunk in result.body_iterator:
-                streamed.append(chunk)
+                streamed.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
 
         self.assertEqual("".join(recorded[i][1] for i in range(len(recorded))), 'Hello')
         self.assertTrue(response.closed)
@@ -111,7 +118,7 @@ class ChaosStreamingASGITests(unittest.IsolatedAsyncioTestCase):
             result = await proxy.chat(make_request(body))
             iterator = result.body_iterator
             first = await anext(iterator)
-            self.assertIn("data:", first)
+            self.assertIn(b"data:", first if isinstance(first, bytes) else first.encode())
             await iterator.aclose()
 
         self.assertTrue(response.closed)
@@ -138,7 +145,7 @@ class ChaosStreamingASGITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status_code, 200)
             chunks = []
             async for chunk in result.body_iterator:
-                chunks.append(chunk)
+                chunks.append(chunk.decode() if isinstance(chunk, bytes) else chunk)
 
         self.assertIn("recovered", "".join(chunks))
         self.assertTrue(client.closed)

@@ -1,81 +1,46 @@
-# ==========================
 # Python
-# ==========================
-
 __pycache__/
 *.py[cod]
 *$py.class
 
-# ==========================
-# Virtual Environment
-# ==========================
-
+# Virtual environments
 .venv/
 venv/
 env/
 
-# ==========================
-# Environment Variables
-# ==========================
-
+# Environment variables / secrets
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
-# ==========================
 # SQLite
-# ==========================
-
 *.db
 *.db-journal
 *.sqlite
 *.sqlite3
 
-# ==========================
-# Pytest
-# ==========================
-
+# Test / lint / coverage artifacts
 .pytest_cache/
-
-# ==========================
-# Ruff
-# ==========================
-
 .ruff_cache/
-
-# ==========================
-# MyPy
-# ==========================
-
 .mypy_cache/
-
-# ==========================
-# Coverage
-# ==========================
-
 .coverage
+.coverage.*
 coverage.xml
+coverage-report.txt
 htmlcov/
 
-# ==========================
 # Build
-# ==========================
-
 build/
 dist/
 *.egg-info/
 
-# ==========================
 # IDE
-# ==========================
-
 .vscode/
 .idea/
 
-# ==========================
 # OS
-# ==========================
-
 .DS_Store
 Thumbs.db
 
@@ -86,10 +51,9 @@ Thumbs.db
 .climem/
 .cognee/
 
-# Local configs
+# Local configs / helper scripts
 openspec/config.yaml
-
-# Local helper scripts
+.opencode/
 test.sh
 test_script.sh
 test_verify.sh
@@ -97,16 +61,6 @@ test_verify.sh
 # Internal documentation
 PROJECT_AUDIT.md
 FUNCTIONAL_INVENTORY.md
-
-# Internal docs
-PROJECT_AUDIT.md
-FUNCTIONAL_INVENTORY.md
-
-# OpenSpec local config
-openspec/config.yaml
-
-# OpenCode local commands
-.opencode/
 
 # E2E test artifacts
 test/_sandbox_*/

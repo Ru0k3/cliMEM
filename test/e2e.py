@@ -57,7 +57,7 @@ def wait_ready(url: str, timeout: float = 60.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            r = httpx.get(url, timeout=2.0)
+            r = httpx.get(url, trust_env=False, timeout=2.0)
             if r.status_code == 200:
                 return True
         except Exception:
@@ -151,7 +151,7 @@ def print_stage_diagnostics(stage: str, log_path: Path) -> None:
         print(f"server log tail ({log_path}):", flush=True)
         print(log_path.read_text(errors="replace")[-6000:], flush=True)
     try:
-        response = httpx.get(f"{MOCK_URL}/request-log", timeout=5)
+        response = httpx.get(f"{MOCK_URL}/request-log", trust_env=False, timeout=5)
         requests = response.json().get("requests", [])
         structured = sum(1 for item in requests if item.get("response_format"))
         embeddings = sum(1 for item in requests if "input" in item and "model" in item)
@@ -210,7 +210,7 @@ def chat(user_text: str, model: str = "proxy") -> dict:
         ],
         "stream": True,
     }
-    with httpx.Client(timeout=120.0) as client:
+    with httpx.Client(trust_env=False, timeout=120.0) as client:
         r = client.post(f"{CLIMEM_URL}/v1/chat/completions", json=payload)
         r.raise_for_status()
         body = r.text
@@ -264,7 +264,7 @@ def main() -> int:
         check("proxy forwarded streamed reply", resp["status"] == 200
               and "Acknowledged" in resp["sse"], f"status={resp['status']}")
 
-        r = httpx.get(f"{MOCK_URL}/last-request", timeout=10)
+        r = httpx.get(f"{MOCK_URL}/last-request", trust_env=False, timeout=10)
         fwd = r.json()
         sys_content = "".join(
             m.get("content", "") for m in fwd.get("messages", [])
@@ -273,7 +273,7 @@ def main() -> int:
         check("first turn has no stale memory injection",
               "prior context remembered" not in sys_content)
 
-        r = httpx.get(f"{CLIMEM_URL}/chat-log", timeout=10)
+        r = httpx.get(f"{CLIMEM_URL}/chat-log", trust_env=False, timeout=10)
         chat_log = r.json()
         check("chat log captured turns", isinstance(chat_log, list)
               and len(chat_log) >= 2, f"entries={len(chat_log)}")
@@ -295,7 +295,7 @@ def main() -> int:
             print(tail)
 
         # ---------------- Phase B: recall ----------------
-        httpx.delete(f"{MOCK_URL}/reset", timeout=10)
+        httpx.delete(f"{MOCK_URL}/reset", trust_env=False, timeout=10)
 
         log_b = ROOT / "test" / "_server_b.log"
         log_b.write_bytes(b"")
@@ -305,7 +305,7 @@ def main() -> int:
         resp = chat(QUERY_USER)
         check("query turn proxied", resp["status"] == 200)
 
-        r = httpx.get(f"{MOCK_URL}/last-request", timeout=10)
+        r = httpx.get(f"{MOCK_URL}/last-request", trust_env=False, timeout=10)
         fwd = r.json()
         sys_content = "\n".join(
             m.get("content", "") for m in fwd.get("messages", [])
@@ -321,7 +321,7 @@ def main() -> int:
               "main.py" in sys_content and "src" in sys_content)
 
         # Title-generation requests must bypass memory injection.
-        httpx.delete(f"{MOCK_URL}/reset", timeout=10)
+        httpx.delete(f"{MOCK_URL}/reset", trust_env=False, timeout=10)
         payload = {
             "model": "proxy",
             "messages": [
@@ -330,9 +330,9 @@ def main() -> int:
                 {"role": "user", "content": QUERY_USER},
             ],
         }
-        with httpx.Client(timeout=30.0) as client:
+        with httpx.Client(trust_env=False, timeout=30.0) as client:
             client.post(f"{CLIMEM_URL}/v1/chat/completions", json=payload)
-        r = httpx.get(f"{MOCK_URL}/last-request", timeout=10)
+        r = httpx.get(f"{MOCK_URL}/last-request", trust_env=False, timeout=10)
         fwd = r.json()
         title_sys = "\n".join(
             m.get("content", "") for m in fwd.get("messages", [])

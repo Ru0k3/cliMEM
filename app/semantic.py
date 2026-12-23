@@ -14,21 +14,45 @@ Properties:
       CLIMEM_SEMANTIC_THRESHOLD moves the precision/recall trade-off
 """
 
+import logging
+import math
 import os
+import threading
+import time
+
+logger = logging.getLogger("climem.semantic")
+
+# Sentences longer than this are truncated before embedding: facts are
+# single sentences, and unbounded input is a CPU sink on the filter path.
+MAX_SENTENCE_CHARS = 2000
+# After a model-load/embed failure, do not retry (and re-log) on every
+# sentence — a missing fastembed/model would otherwise be retried, with a
+# download attempt, for every candidate sentence in every session.
+FAILURE_COOLDOWN_SECONDS = 300.0
 
 # Read config eagerly (cheap), load the model lazily (expensive).
 ENABLED = os.getenv("CLIMEM_SEMANTIC", "1").strip().lower() not in {
     "0", "false", "no", "off",
 }
-try:
-    # Margin by which the best fact-category must beat the small-talk
-    # reference (cosine units). Calibrated on MiniLM-class models:
-    # real-world facts measured >= ~+0.06, small talk <= ~+0.07 and often
-    # negative. Default 0.10 biases toward precision — a missed fact is
-    # cheaper than junk memories injected into every future request.
-    THRESHOLD = float(os.getenv("CLIMEM_SEMANTIC_THRESHOLD", "0.10"))
-except ValueError:
-    THRESHOLD = 0.10
+# Margin by which the best fact-category must beat the small-talk
+# reference (cosine units). Calibrated on MiniLM-class models:
+# real-world facts measured >= ~+0.06, small talk <= ~+0.07 and often
+# negative. Default 0.10 biases toward precision — a missed fact is
+# cheaper than junk memories injected into every future request.
+# A margin lives in [-2, 2]; anything outside (or NaN/inf) is a config
+# error and falls back to the default rather than silently disabling
+# or force-enabling the tier.
+def _parse_threshold(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.10
+    if not math.isfinite(value) or not -2.0 <= value <= 2.0:
+        return 0.10
+    return value
+
+
+THRESHOLD = _parse_threshold(os.getenv("CLIMEM_SEMANTIC_THRESHOLD", "0.10"))
 
 MODEL_NAME = os.getenv(
     "EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
@@ -88,30 +112,79 @@ CATEGORY_DESCRIPTIONS = {
 }
 
 
+class _CooldownError(RuntimeError):
+    """Semantic tier recently failed; skip without retrying or re-logging."""
+
+
+def _embed(model, text: str) -> list[float]:
+    """One embedding as plain floats (no numpy dependency in this module)."""
+    vector = next(iter(model.embed([text])))
+    values = [float(v) for v in vector]
+    if not values or not all(math.isfinite(v) for v in values):
+        raise ValueError("embedding model returned an empty/non-finite vector")
+    return values
+
+
+def _normalized(values: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm == 0.0:
+        return [0.0] * len(values)
+    return [v / norm for v in values]
+
+
+def _dot(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
 class _Engine:
-    """Lazy singleton around fastembed + cached category vectors."""
+    """Lazy, thread-safe singleton around fastembed + cached category vectors."""
 
     def __init__(self) -> None:
         self._model = None
-        self._cat_matrix = None  # (n_categories, dim) normalized numpy
+        self._cats: list[str] = []
+        self._cat_vectors: list[list[float]] = []
+        self._chitchat_vector: list[float] = []
+        self._lock = threading.Lock()
+        self._failed_until = 0.0
 
     def _ensure(self):
         if self._model is not None:
             return
-        print(f"[semantic] loading embedding model '{MODEL_NAME}' "
-              f"(first use downloads ~90MB)...")
-        from fastembed import TextEmbedding
+        with self._lock:
+            if self._model is not None:
+                return
+            if time.monotonic() < self._failed_until:
+                raise _CooldownError("semantic tier in failure cooldown")
+            try:
+                if not MODEL_NAME or not MODEL_NAME.strip():
+                    raise ValueError("EMBEDDING_MODEL is empty")
+                logger.info(
+                    "loading embedding model %r (first use may download it)",
+                    MODEL_NAME,
+                )
+                from fastembed import TextEmbedding
 
-        self._model = TextEmbedding(model_name=MODEL_NAME)
-        cats = list(CATEGORY_DESCRIPTIONS.keys())
-        descs = [CATEGORY_DESCRIPTIONS[c] for c in cats]
-        descs.append(CHITCHAT_DESCRIPTION)
-        import numpy as np
-
-        matrix = np.vstack([next(self._model.embed([d])) for d in descs])
-        matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
-        self._cat_matrix = (cats, matrix[:-1], matrix[-1])
-        print("[semantic] ready")
+                model = TextEmbedding(model_name=MODEL_NAME)
+                cats = list(CATEGORY_DESCRIPTIONS.keys())
+                vectors = [
+                    _normalized(_embed(model, CATEGORY_DESCRIPTIONS[c]))
+                    for c in cats
+                ]
+                chitchat = _normalized(_embed(model, CHITCHAT_DESCRIPTION))
+                dims = {len(v) for v in vectors} | {len(chitchat)}
+                if len(dims) != 1:
+                    raise ValueError("inconsistent embedding dimensions")
+            except Exception:
+                self._failed_until = (
+                    time.monotonic() + FAILURE_COOLDOWN_SECONDS
+                )
+                raise
+            # Publish only fully-built state.
+            self._cats = cats
+            self._cat_vectors = vectors
+            self._chitchat_vector = chitchat
+            self._model = model
+            logger.info("semantic tier ready")
 
     def rank(self, sentence: str):
         """Return [(category, margin)] sorted best-first for one sentence.
@@ -120,20 +193,20 @@ class _Engine:
         description MINUS its cosine to the small-talk reference. Only the
         sign and relative size matter: a positive margin means the
         sentence is more fact-like than small-talk-like for that category,
-        and THRESHOLD decides how clearly it must win.
+        and THRESHOLD decides how clearly it must win. Ties break by
+        category name so results are deterministic.
         """
         self._ensure()
-        import numpy as np
-
-        q = next(self._model.embed([sentence]))
-        norm = float(np.linalg.norm(q))
-        if norm == 0.0:
+        query = _normalized(_embed(self._model, sentence))
+        if not any(query) or len(query) != len(self._chitchat_vector):
             return []
-        q = q / norm
-        cats, matrix, chitchat_vec = self._cat_matrix
-        scores = (matrix @ q) - float(chitchat_vec @ q)
-        ranked = sorted(zip(cats, (float(s) for s in scores)),
-                        key=lambda pair: pair[1], reverse=True)
+        chitchat_score = _dot(self._chitchat_vector, query)
+        ranked = [
+            (cat, _dot(vector, query) - chitchat_score)
+            for cat, vector in zip(self._cats, self._cat_vectors)
+        ]
+        ranked = [(c, s) for c, s in ranked if math.isfinite(s)]
+        ranked.sort(key=lambda pair: (-pair[1], pair[0]))
         return ranked
 
 
@@ -145,27 +218,42 @@ def classify(sentence: str):
     Classify a sentence that the regex tier could not categorize.
 
     Returns (category, score) when the best match clears THRESHOLD,
-    otherwise None. Never raises — failures degrade to None.
+    otherwise None. Never raises — failures degrade to None (regex-only
+    extraction continues) and are logged once per cooldown window.
     """
-    if not ENABLED or not sentence or len(sentence.split()) < 6:
+    if not ENABLED or not isinstance(sentence, str):
+        return None
+    sentence = sentence.strip()[:MAX_SENTENCE_CHARS]
+    if len(sentence.split()) < 6:
         return None
     try:
         ranked = _engine.rank(sentence)
+    except _CooldownError:
+        return None
     except Exception as exc:  # fail-open: heuristic-only extraction continues
-        print(f"[WARN] semantic tier unavailable ({exc!r}); "
-              f"continuing with regex cues only")
+        logger.warning(
+            "semantic tier unavailable (%s: %s); continuing with regex "
+            "cues only (retry after cooldown)",
+            type(exc).__name__, exc,
+        )
         return None
 
     if not ranked:
         return None
     best_cat, best_score = ranked[0]
-    if best_score >= THRESHOLD:
+    threshold = THRESHOLD if math.isfinite(THRESHOLD) else 0.10
+    if best_cat in CATEGORY_DESCRIPTIONS and best_score >= threshold:
         return best_cat, best_score
     return None
 
 
 def warmup() -> bool:
-    """Pre-load the model; used by tests/verification, safe to skip."""
+    """Pre-load the model; used by tests/verification, safe to skip.
+
+    Respects CLIMEM_SEMANTIC=0: a disabled tier is never loaded.
+    """
+    if not ENABLED:
+        return False
     try:
         _engine._ensure()
         return True
