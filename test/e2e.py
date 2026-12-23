@@ -312,7 +312,7 @@ def main() -> int:
             m.get("content", "") for m in fwd.get("messages", [])
             if m.get("role") == "system"
         )
-        injected = "prior context remembered" in sys_content
+        injected = "recalled_project_memory" in sys_content
         recalled_pg = "postgres" in sys_content.lower()
         check("memory injected into system message", injected)
         check("recalled fact mentions PostgreSQL", recalled_pg)
