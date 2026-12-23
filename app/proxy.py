@@ -74,7 +74,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 # Read timeout is idle time between upstream chunks, not total stream time,
 # so a slow first token / reasoning pause does not kill a healthy stream.
 PROVIDER_TIMEOUT_SECONDS = _env_float("CLIMEM_PROVIDER_TIMEOUT_SECONDS", 120.0, 1.0, 3600.0)
-MEMORY_TIMEOUT_SECONDS = _env_float("CLIMEM_MEMORY_TIMEOUT_SECONDS", 10.0, 0.1, 300.0)
+MEMORY_TIMEOUT_SECONDS = _env_float("CLIMEM_MEMORY_TIMEOUT_SECONDS", 5.0, 0.1, 300.0)
 MAX_REQUEST_BYTES = _env_int("CLIMEM_MAX_REQUEST_BYTES", 32 * 1024 * 1024, 1024, 512 * 1024 * 1024)
 MAX_RESPONSE_BYTES = _env_int("CLIMEM_MAX_RESPONSE_BYTES", 32 * 1024 * 1024, 1024, 512 * 1024 * 1024)
 MAX_STREAM_BYTES = _env_int("CLIMEM_MAX_STREAM_BYTES", 64 * 1024 * 1024, 1024, 1024 * 1024 * 1024)

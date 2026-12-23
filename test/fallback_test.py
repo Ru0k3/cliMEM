@@ -117,6 +117,21 @@ def main() -> int:
         "CLI_TOOL=opencode\n"
         f"MODEL_PROXY={PRIMARY}\n"
         f"MODEL_FALLBACK={SECONDARY},{TERTIARY}\n"
+        # Keep Cognee offline against the mock (else recall retries a real
+        # LLM endpoint and each chat stalls on memory timeouts).
+        "LLM_PROVIDER=openai\n"
+        "LLM_API_KEY=<redacted>"
+        "OPENAI_API_KEY=<redacted>"
+        "LLM_MODEL=openai/mock-chat\n"
+        f"LLM_ENDPOINT={MOCK_URL}/v1\n"
+        "EMBEDDING_PROVIDER=openai_compatible\n"
+        "EMBEDDING_MODEL=mock-embedding\n"
+        f"EMBEDDING_ENDPOINT={MOCK_URL}/v1\n"
+        "EMBEDDING_API_KEY=<redacted>"
+        "EMBEDDING_DIMENSIONS=384\n"
+        "COGNEE_MODE=local\n"
+        "CLIMEM_MEMORY_TIMEOUT_SECONDS=3\n"
+        "CLIMEM_MEMORY_RECALL_TIMEOUT_SECONDS=3\n"
     )
 
     mock = subprocess.Popen(
